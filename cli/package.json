@@ -1,0 +1,19 @@
+{
+  "name": "sshxctl",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/main.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile dist/sshxctl",
+    "check": "tsc --noEmit",
+    "test": "bun test ./test/",
+    "test:local": "bun run build && bun test integration/local.test.ts"
+  },
+  "dependencies": {
+    "@xterm/headless": "^6.0.0",
+    "cbor-x": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0",
+    "typescript": "^5.9.3"
+  }
+}

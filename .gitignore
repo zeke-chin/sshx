@@ -1,7 +1,11 @@
 /.vscode
+.env
 
 /target
 
 /node_modules
 /.svelte-kit
 /build
+
+/cli/node_modules
+/cli/dist

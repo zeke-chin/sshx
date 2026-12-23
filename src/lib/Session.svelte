@@ -11,6 +11,7 @@
   import { debounce, throttle } from "lodash-es";
 
   import { Encrypt } from "./encrypt";
+  import { browserArgon2id } from "./browser-argon2";
   import { createLock } from "./lock";
   import { Srocket } from "./srocket";
   import type { WsClient, WsServer, WsUser, WsWinsize } from "./protocol";
@@ -134,11 +135,11 @@
     const key = window.location.hash?.slice(1).split(",")[0] ?? "";
     const writePassword = window.location.hash?.slice(1).split(",")[1] ?? null;
 
-    encrypt = await Encrypt.new(key);
+    encrypt = await Encrypt.new(key, browserArgon2id);
     const encryptedZeros = await encrypt.zeros();
 
     const writeEncryptedZeros = writePassword
-      ? await (await Encrypt.new(writePassword)).zeros()
+      ? await (await Encrypt.new(writePassword, browserArgon2id)).zeros()
       : null;
 
     srocket = new Srocket<WsServer, WsClient>(`/api/s/${id}`, {

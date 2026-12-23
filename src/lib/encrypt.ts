@@ -8,17 +8,22 @@
 const SALT: string =
   "This is a non-random salt for sshx.io, since we want to stretch the security of 83-bit keys!";
 
+export type Argon2id = (options: {
+  pass: string;
+  salt: string;
+  mem: number;
+  time: number;
+  parallelism: number;
+  hashLen: number;
+}) => Promise<Uint8Array> | Uint8Array;
+
 export class Encrypt {
   private constructor(private aesKey: CryptoKey) {}
 
-  static async new(key: string): Promise<Encrypt> {
-    const argon2 = await import(
-      "argon2-browser/dist/argon2-bundled.min.js" as any
-    );
-    const result = await argon2.hash({
+  static async new(key: string, argon2id: Argon2id): Promise<Encrypt> {
+    const hash = await argon2id({
       pass: key,
       salt: SALT,
-      type: argon2.ArgonType.Argon2id,
       mem: 19 * 1024, // Memory cost in KiB
       time: 2, // Number of iterations
       parallelism: 1,
@@ -26,11 +31,7 @@ export class Encrypt {
     });
     const aesKey = await crypto.subtle.importKey(
       "raw",
-      Uint8Array.from(
-        result.hashHex
-          .match(/.{1,2}/g)
-          .map((byte: string) => parseInt(byte, 16)),
-      ),
+      Uint8Array.from(hash),
       { name: "AES-CTR" },
       false,
       ["encrypt"],

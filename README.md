@@ -16,6 +16,10 @@ A secure web-based, collaborative terminal.
 
 Visit [sshx.io](https://sshx.io) to learn more.
 
+To join an existing session from a script or agent, see
+[sshxctl](cli/README.md). It can open windows, run commands, and read terminal
+screens over the same encrypted connection as the web client.
+
 ## Installation
 
 Just run this command to get the `sshx` binary for your platform.
