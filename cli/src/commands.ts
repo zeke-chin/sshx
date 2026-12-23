@@ -5,10 +5,12 @@ import { Connection, credentials, type Link } from "./connection";
 import { CliError, type Command } from "./options";
 import { WindowStream } from "./stream";
 import { execution } from "./terminal";
+import { copyFile, CopyChannel, type CopyResult } from "./copy";
 
 type Live = Awaited<ReturnType<typeof Connection.open>>;
 type Window = WsWinsize & { id: number };
 export type Result =
+  | CopyResult
   | { windows: Window[]; can_write: boolean }
   | Window
   | { id: number; closed: true }
@@ -23,6 +25,8 @@ type Listener = (update: Update, error?: unknown) => void;
 export class Session {
   private live?: Live;
   private streams = new Map<number, WindowStream>();
+  private copy?: CopyChannel;
+  private cleanup = new Set<number>();
   private listeners = new Set<Listener>();
   private busy = new Set<string>();
   private ping = 1n;
@@ -36,11 +40,12 @@ export class Session {
     return {
       connected: !!this.live,
       user_id: this.live?.userId ?? null,
-      subscriptions: this.streams.size,
+      subscriptions: this.streams.size + (this.copy ? 1 : 0),
     };
   }
 
   private notify(update: Update = {}, error?: unknown) {
+    if (error) this.copy?.fail(error);
     for (const listener of this.listeners) listener(update, error);
   }
 
@@ -70,6 +75,8 @@ export class Session {
 
   private reconcile(live: Live) {
     const sizes = new Map(live.shells);
+    if (this.copy && !sizes.has(this.copy.id))
+      this.copy.fail(new CliError("CLOSED", "Transfer window closed."));
     for (const [id, stream] of this.streams) {
       const size = sizes.get(id);
       if (size) stream.resize(size);
@@ -98,6 +105,7 @@ export class Session {
       this.notify({ pong });
     } else if (message.chunks) {
       const [id, seq, chunks] = message.chunks;
+      if (this.copy?.id === id) return this.copy.append(BigInt(seq), chunks);
       const stream = this.streams.get(id);
       if (!stream) return;
       const update = await stream.append(live.client, BigInt(seq), chunks);
@@ -114,6 +122,12 @@ export class Session {
         return;
       }
       this.live = live;
+      // A dropped connection can leave our dedicated PTY waiting for input.
+      for (const id of this.cleanup) {
+        if (live.shells.some(([sid]) => sid === id))
+          live.client.send({ close: id });
+      }
+      this.cleanup.clear();
       this.reconcile(live);
       for (const stream of this.streams.values())
         stream.subscribe(live.client, this.ping++);
@@ -156,6 +170,13 @@ export class Session {
     this.shutdown.abort();
     clearTimeout(this.retry);
     clearInterval(this.heartbeat);
+    if (this.copy && this.live) {
+      try {
+        this.live.client.send({ close: this.copy.id });
+      } catch {
+        // The WebSocket may have already closed.
+      }
+    }
     this.live?.client.dispose();
     this.notify({}, new CliError("STOPPED", "The daemon stopped."));
     for (const stream of this.streams.values()) stream.dispose();
@@ -177,10 +198,12 @@ export class Session {
     }
     if (command.kind !== "screen" && !live.canWrite)
       throw new CliError("READ_ONLY", "This sshx link is read-only.", 3);
+    if ("id" in command && this.copy?.id === command.id)
+      throw new CliError("BUSY", "Window reserved for file transfer.");
 
     // Keep independent windows concurrent. Allow screen and Ctrl-C during exec.
     const slot =
-      command.kind === "new" ? "new" : `${command.kind}:${command.id}`;
+      "id" in command ? `${command.kind}:${command.id}` : command.kind;
     const exclusive = command.kind !== "screen";
     if (exclusive && this.busy.has(slot))
       throw new CliError(
@@ -190,6 +213,26 @@ export class Session {
     if (exclusive) this.busy.add(slot);
     try {
       if (command.kind === "new") return await this.create(live, signal);
+      if (command.kind === "cp") {
+        const win = await this.run({ kind: "new" }, signal);
+        if (!("cols" in win))
+          throw new CliError("INTERNAL", "Missing transfer window.");
+        const { id } = win;
+        try {
+          this.copy = new CopyChannel(live.client, id, signal);
+          live.client.send({ subscribe: [id, 0] });
+          return await copyFile(command, this.copy);
+        } finally {
+          this.copy = undefined;
+          if (!this.live) this.cleanup.add(id);
+          else if (this.live.shells.some(([sid]) => sid === id))
+            await this.operate(
+              this.live,
+              { kind: "close", id },
+              AbortSignal.timeout(1500),
+            ).catch(() => this.cleanup.add(id));
+        }
+      }
       return await this.operate(live, command, signal);
     } finally {
       this.busy.delete(slot);

@@ -1,12 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { lstat } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 export class CliError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 1) {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 1,
+    readonly details?: { size_bytes: number; limit_bytes: number },
+  ) {
     super(message);
   }
 }
+
+export const DEFAULT_MAX_SIZE = 64 * 1024 * 1024;
+const defaultMiB = DEFAULT_MAX_SIZE / (1024 * 1024);
+const copyTimeout = "30m";
 
 export const help = `sshxctl <command> [--json | --text] [--timeout 30s]
 
@@ -19,15 +29,45 @@ export const help = `sshxctl <command> [--json | --text] [--timeout 30s]
   send ID --key ctrl-c                   Send a key (ctrl-a..z, enter, tab,
                                          escape, backspace, up/down/left/right)
   close ID                               Close a window
+  cp SOURCE DEST [--max-size ${defaultMiB}MiB]      Copy a single file to or from :/path
+     [--sha256 HEX]                      Optionally require this SHA-256 digest
   daemon status                          Inspect this link's local daemon
   daemon stop                            Disconnect it without closing windows
   -V, -v, --version                      Show the local CLI version without connecting
 
 Connections are reused automatically and expire after 10 idle minutes.
+cp defaults to ${defaultMiB} MiB per file and a ${copyTimeout} timeout. See sshxctl cp --help
+for examples. Downloads are visible to viewers of the shared session.
 
 Use --stdin in place of text or command. Pass -- before a leading dash.
 SSHX_URL comes from the environment or .env. JSON is the default when piped.
 exec returns the remote exit status. A timeout (124) does not stop the command.`;
+
+const copyHelp = `sshxctl cp SOURCE DEST [options]
+
+Copy one regular file. Prefix the remote absolute path with :/ and give
+both file names. The destination directory must already exist.
+
+Examples
+  sshxctl cp ./app.zip :/tmp/app.zip
+  sshxctl cp :/tmp/app.zip ./app.zip --json
+  sshxctl cp :/tmp/large.bin ./large.bin --max-size 256MiB
+
+Options
+  --max-size SIZE  Limit this copy only. Default ${defaultMiB} MiB of original file data.
+                   Use a positive byte count or an integer with a unit
+                   (KiB, MiB, GiB, KB, MB, GB). The limit is inclusive.
+  --sha256 HEX     Require a specific SHA-256 digest (64 hex digits).
+  --timeout TIME   Total timeout (default ${copyTimeout}). A stalled request stops after 90s.
+  --json | --text  Print JSON (default when piped) or plain text.
+
+Oversized files fail with FILE_TOO_LARGE (exit 2) before data transfer.
+Rerun the same command to resume. SHA-256 is checked automatically.
+Identical files are skipped. Different existing files are never overwritten.
+
+Both directions require a writable SSHX_URL and a free terminal window.
+The remote host needs sh and common Unix tools. No Python is required.
+Session viewers can see the downloaded data.`;
 
 export function parseLink(value: string | undefined) {
   if (!value) {
@@ -91,7 +131,17 @@ export function envURL(source: string) {
   return match?.[1] ?? match?.[2] ?? match?.[3];
 }
 
+export type CopyCommand = {
+  kind: "cp";
+  upload: boolean;
+  local: string;
+  remote: string;
+  maxSize: number;
+  expected?: string;
+};
+
 export type Command =
+  | CopyCommand
   | { kind: "ls" }
   | { kind: "new" }
   | { kind: "screen"; id: number }
@@ -103,6 +153,42 @@ export type Control = { kind: "daemon"; action: "status" | "stop" };
 
 function usage(message: string): never {
   throw new CliError("USAGE", message + " See sshxctl --help.", 2);
+}
+
+export function parseSize(input: string): number {
+  const match = /^(\d+)(b|[kmg]i?b)?$/i.exec(input);
+  if (match) {
+    const unit = match[2]?.toLowerCase() ?? "b";
+    const scale: Record<string, number> = {
+      b: 1,
+      kb: 1000,
+      mb: 1e6,
+      gb: 1e9,
+      kib: 1024,
+      mib: 1024 ** 2,
+      gib: 1024 ** 3,
+    };
+    const size = Number(match[1]) * scale[unit];
+    if (Number.isSafeInteger(size) && size > 0) return size;
+  }
+  return usage("Invalid --max-size. Use a positive byte count, 64MiB or 1GiB.");
+}
+
+export function checkSize(bytes: number, limit: number) {
+  if (
+    !Number.isSafeInteger(bytes) ||
+    bytes < 0 ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1
+  )
+    throw new CliError("SIZE", "Invalid file size or copy limit.");
+  if (bytes > limit)
+    throw new CliError(
+      "FILE_TOO_LARGE",
+      `File has ${bytes} bytes, limit is ${limit} bytes. To allow this file use --max-size ${bytes}.`,
+      2,
+      { size_bytes: bytes, limit_bytes: limit },
+    );
 }
 
 function integer(text: string, label: string, min: number, max: number) {
@@ -142,15 +228,29 @@ async function readInput() {
   return Buffer.concat(chunks).toString();
 }
 
+const flags = {
+  json: { type: "boolean" },
+  text: { type: "boolean" },
+  timeout: { type: "string" },
+  key: { type: "string" },
+  enter: { type: "boolean" },
+  stdin: { type: "boolean" },
+  "max-size": { type: "string", multiple: true },
+  sha256: { type: "string" },
+} as const;
+
+export function helpFor(args: string[]) {
+  // Allow incomplete commands and show help before opening files or a session.
+  const { positionals } = parseArgs({
+    args,
+    options: flags,
+    allowPositionals: true,
+    strict: false,
+  });
+  return positionals[0] === "cp" ? copyHelp : help;
+}
+
 export async function options(args: string[]) {
-  const flags = {
-    json: { type: "boolean" },
-    text: { type: "boolean" },
-    timeout: { type: "string" },
-    key: { type: "string" },
-    enter: { type: "boolean" },
-    stdin: { type: "boolean" },
-  } as const;
   function parse() {
     try {
       return parseArgs({ args, options: flags, allowPositionals: true });
@@ -162,7 +262,11 @@ export async function options(args: string[]) {
     values,
     positionals: [kind, ...params],
   } = parse();
-  const timeout = parseDuration(values.timeout ?? "30s");
+  const timeout = parseDuration(
+    values.timeout ?? (kind === "cp" ? copyTimeout : "30s"),
+  );
+  if (kind !== "cp" && (values["max-size"] || values.sha256 !== undefined))
+    usage("--max-size and --sha256 require cp.");
   if (values.text && values.json) usage("Choose --text or --json.");
   if (kind !== "send" && (values.key !== undefined || values.enter))
     usage("--key and --enter require send.");
@@ -178,6 +282,7 @@ export async function options(args: string[]) {
       "exec",
       "send",
       "daemon",
+      "cp",
     ].includes(kind)
   )
     usage("Unknown command.");
@@ -186,7 +291,34 @@ export async function options(args: string[]) {
     if (params.length !== n) usage("Wrong number of arguments.");
   }
   let command: Command | Control;
-  if (kind === "daemon") {
+  if (kind === "cp") {
+    count(2);
+    const [src, dest] = params;
+    const upload = dest.startsWith(":/");
+    if (
+      upload === src.startsWith(":/") ||
+      params.some((p) => !p || p.endsWith("/") || /[\x00-\x1f\x7f]/.test(p))
+    )
+      usage(
+        "Specify two file names and exactly one remote path starting with :/.",
+      );
+    const local = resolve(upload ? src : dest);
+    const remote = (upload ? dest : src).slice(1);
+    const sizes = values["max-size"];
+    if (sizes && sizes.length !== 1) usage("Specify --max-size only once.");
+    const maxSize = sizes ? parseSize(sizes[0]) : DEFAULT_MAX_SIZE;
+    const expected = values.sha256?.toLowerCase();
+    if (expected !== undefined && !/^[0-9a-f]{64}$/.test(expected))
+      usage("Expected a 64-character SHA-256 hex digest.");
+    if (upload) {
+      // Reject oversize uploads even before resolving SSHX_URL or starting a daemon.
+      const source = await lstat(local).catch(() => undefined);
+      if (!source?.isFile())
+        throw new CliError("SOURCE", "Expected a local regular file.");
+      checkSize(source.size, maxSize);
+    }
+    command = { kind, local, remote, upload, maxSize, expected };
+  } else if (kind === "daemon") {
     count(1);
     const action = params[0];
     if (action !== "status" && action !== "stop")

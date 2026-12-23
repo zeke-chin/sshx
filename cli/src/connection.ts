@@ -135,8 +135,8 @@ export class Connection {
     this.socket.send(encode(message));
   }
 
-  async input(id: number, text: string, signal: AbortSignal) {
-    const bytes = Buffer.from(text);
+  async input(id: number, input: string | Buffer, signal: AbortSignal) {
+    const bytes = typeof input === "string" ? Buffer.from(input) : input;
     // Reserve a distinct byte range before yielding to concurrent callers.
     const offset = this.inputOffset;
     this.inputOffset += BigInt(bytes.length);

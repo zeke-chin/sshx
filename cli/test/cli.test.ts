@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { cipher } from "../src/connection";
-import { envURL, options, parseLink } from "../src/options";
+import {
+  checkSize,
+  DEFAULT_MAX_SIZE,
+  envURL,
+  options,
+  parseLink,
+  parseSize,
+} from "../src/options";
 import { Capture, execution, Screen } from "../src/terminal";
 
 test("keep both secrets in the fragment, out of the WebSocket URL", () => {
@@ -57,6 +64,49 @@ test("validate command arguments and decode key names", async () => {
   ]);
   expect(command).toEqual({ kind: "send", id: 2, text: "\x03" });
   expect(timeout).toBe(250);
+});
+
+test("copy limit is inclusive and scoped to one file in one invocation", async () => {
+  const args = ["cp", ":/tmp/file", "./file"];
+  expect(DEFAULT_MAX_SIZE).toBe(67108864);
+  expect(parseSize("64mib")).toBe(DEFAULT_MAX_SIZE);
+  expect(parseSize("64MB")).toBe(64000000);
+  expect(parseSize("1024")).toBe(1024);
+  expect(parseSize("2GiB")).toBe(2147483648);
+  checkSize(0, DEFAULT_MAX_SIZE);
+  checkSize(67108864, DEFAULT_MAX_SIZE);
+  expect(() => checkSize(67108865, DEFAULT_MAX_SIZE)).toThrow(
+    "--max-size 67108865",
+  );
+  expect(
+    (await options([...args, "--max-size", "128MiB"])).command,
+  ).toMatchObject({ maxSize: 134217728 });
+  expect((await options(args)).command).toMatchObject({
+    maxSize: DEFAULT_MAX_SIZE,
+    upload: false,
+    remote: "/tmp/file",
+  });
+  for (const size of [
+    "0",
+    "0GiB",
+    "1.5MiB",
+    "unlimited",
+    "-1",
+    "1m",
+    "",
+    "9007199254740992",
+    "9999999999GiB",
+  ])
+    expect(() => parseSize(size)).toThrow();
+  for (const invalid of [
+    ["ls", "--max-size", "1GiB"],
+    [...args, "--max-size", "1GiB", "--max-size", "2GiB"],
+    [...args, "--sha256", "bad"],
+    ["cp", ":/file", ":/other"],
+    ["cp", "file", "other"],
+    ["cp", ":/tmp/file\nextra", "other"],
+  ])
+    await expect(options(invalid)).rejects.toThrow();
 });
 
 test("exit markers survive splits at every byte, including inside UTF-8", () => {

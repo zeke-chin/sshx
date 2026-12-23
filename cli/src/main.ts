@@ -1,8 +1,10 @@
 import { name, version } from "../package.json";
 import { run, serve } from "./daemon";
-import { CliError, help, options } from "./options";
+import { CliError, helpFor, options } from "./options";
 
 function text(result: Awaited<ReturnType<typeof run>>) {
+  if ("sha256" in result)
+    return `${result.status} ${result.bytes} bytes, SHA-256 ${result.sha256}\n`;
   if ("running" in result) {
     if (!result.running) return "Stopped\n";
     const state = result.connected ? "connected" : "connecting";
@@ -42,7 +44,7 @@ if (args.length === 1 && args[0] === "--daemon-child") {
       process.exitCode = 1;
   }
 } else if (!args.length || flags.includes("--help") || flags.includes("-h")) {
-  console.log(help);
+  console.log(helpFor(flags));
 } else if (flags.some((arg) => ["--version", "-V", "-v"].includes(arg))) {
   console.log(
     flags.includes("--json")
@@ -69,7 +71,9 @@ if (args.length === 1 && args[0] === "--daemon-child") {
       (!flags.includes("--text") && !process.stdout.isTTY)
     ) {
       console.error(
-        JSON.stringify({ error: { code: error.code, message: error.message } }),
+        JSON.stringify({
+          error: { code: error.code, message: error.message, ...error.details },
+        }),
       );
     } else {
       console.error(`sshxctl: ${error.message}`);

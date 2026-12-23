@@ -26,7 +26,14 @@ type Status =
     };
 type Reply =
   | { result: Result | Status }
-  | { error: { code: string; message: string; status: number } };
+  | {
+      error: {
+        code: string;
+        message: string;
+        status: number;
+        details?: CliError["details"];
+      };
+    };
 type Bootstrap = { link: Link; idle: number };
 
 function address(link: Link) {
@@ -129,6 +136,18 @@ export async function run(
         throw new CliError("DAEMON", "Could not start the local daemon.");
       await Bun.sleep(15);
     }
+  } else if (command.kind === "cp") {
+    // An installed pre-cp daemon may still be serving other CLI processes.
+    const status = await run({ kind: "daemon", action: "status" }, timeout);
+    if (
+      "running" in status &&
+      status.running &&
+      (!status.version || status.version === "0.2.0")
+    )
+      throw new CliError(
+        "DAEMON_VERSION",
+        "This daemon predates cp. Let it expire or run sshxctl daemon stop when idle.",
+      );
   }
   if (Date.now() >= deadline) throw timeoutError();
   let reply: Reply;
@@ -154,8 +173,8 @@ export async function run(
     );
   }
   if ("error" in reply) {
-    const { code, message, status } = reply.error;
-    throw new CliError(code, message, status);
+    const { code, message, status, details } = reply.error;
+    throw new CliError(code, message, status, details);
   }
   return reply.result;
 }
@@ -224,6 +243,7 @@ export async function serve() {
             code: error.code,
             message: error.message,
             status: error.status,
+            details: error.details,
           },
         });
       } finally {

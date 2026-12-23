@@ -100,8 +100,44 @@ sshxctl close "$id"
 | `sshxctl send ID --key ctrl-c`     | 发送单个按键，例如 Ctrl-C                         |
 | `sshxctl screen ID`                | 读取窗口当前可见的文本                            |
 | `sshxctl close ID`                 | 关闭指定窗口                                      |
+| `sshxctl cp SOURCE DEST`           | 上传或下载单个普通文件，默认最多 64 MiB           |
 | `sshxctl daemon status`            | 查看当前链接的本地进程、连接状态和订阅窗口数      |
 | `sshxctl daemon stop`              | 断开当前链接的本地连接，保留远程窗口              |
+
+### 用 cp 传文件
+
+运行 `sshxctl cp --help` 或 `sshxctl cp -h` 可离线查看大小限制、参数和传输示例。
+
+从 0.3.0 开始，`:/` 后面是当前会话中的远端绝对路径。另一端是本地文件，按发起命令
+时的目录解析。两边都写明文件名，目标目录需要已经存在。
+
+```sh
+sshxctl cp ./settings.json :/tmp/settings.json
+sshxctl cp :/tmp/muse.tar.xz ./muse.tar.xz --json
+sshxctl cp :/tmp/large.bin ./large.bin --max-size 256MiB
+```
+
+**默认上限是每个文件 64 MiB（67,108,864 字节），含边界。** 以文件的原始字节数计
+，Base64 开销不计入上限。可以为单次命令指定正整数字节数或带单位的整数，如
+`8MiB`、`256MiB`、`1GiB`。也接受十进制单位，`1MB` 为 1,000,000 字节。上限不会写
+入 Daemon 配置。超限时退出码为 2，JSON 错误包含 `FILE_TOO_LARGE`、 `size_bytes`
+和 `limit_bytes`。上传在本地连接前检查，下载先查询大小，超限就停止，不传文件内容
+，也不创建本地文件。
+
+断线后重新运行相同命令即可续传。程序核对已有数据的前缀，完成后校验整个文件的
+SHA-256。已知来源摘要时可以加 `--sha256` 和 64 位十六进制值。目标内容相同会返回
+`unchanged`，不同则返回 `DEST_EXISTS`，不会覆盖。成功的 JSON 包含
+`status`、`bytes`、`sha256` 和 `resumed_from`。复制默认总超时为 30 分钟，可用
+`--timeout 60m` 调整。一次请求等待远端响应超过 90 秒会停止。
+
+需要可写链接和一个空余窗口。远端只需常见的 Unix 工具，无需 Python、Node 或安装新
+服务。使用 `sh`、`stty`、`head -c`、`wc`、`sha256sum` 或 `shasum -a 256`。下载另
+用 `dd` 和 `base64`，上传另用 `ln` 和 `rm`。接收文件系统需支持硬链接。 **会话中
+的其他查看者能读到下载内容。** 下载 64 MiB 会产生约 85 MiB 的 Base64 文本，浏览
+器也可能接收和渲染这些内容。请勿操作临时传输窗口。
+
+如果升级后仍在运行 0.2.0 的 Daemon，可等它空闲退出，或在没有任务进行时运行
+`sshxctl daemon stop`。详见[传输实现与测试](design/file-transfer.md)。
 
 ### 需要结果和退出码时用 exec
 
@@ -178,7 +214,7 @@ CLI 自身失败时会将错误写入本地标准错误。下面的 JSON 表示�
 | `3`        | 认证失败或链接只读   | 检查链接中的密钥和 `can_write`              |
 | `124`      | 等待超时             | 先读取屏幕，确认远程命令的状态              |
 
-默认等待 30 秒。`--timeout` 支持 `500ms`、`30s`、`2m` 等写法。
+除 `cp` 外默认等待 30 秒。`--timeout` 支持 `500ms`、`30s`、`2m` 等写法。
 
 **超时不会自动停止远程命令。** CLI 也不会自动重发写操作。需要中断前台程序时，可
 以执行 `sshxctl send 1 --key ctrl-c`。
