@@ -1,11 +1,12 @@
 import { randomInt } from "node:crypto";
 import { arrangeNewTerminal } from "../../src/lib/arrange";
-import type { WsWinsize } from "../../src/lib/protocol";
-import { Connection } from "./connection";
-import { CliError, loadLink, type Command } from "./options";
-import { execution, render } from "./terminal";
+import type { WsServer, WsWinsize } from "../../src/lib/protocol";
+import { Connection, credentials, type Link } from "./connection";
+import { CliError, type Command } from "./options";
+import { WindowStream } from "./stream";
+import { execution } from "./terminal";
 
-type Shells = [number, WsWinsize][];
+type Live = Awaited<ReturnType<typeof Connection.open>>;
 type Window = WsWinsize & { id: number };
 export type Result =
   | { windows: Window[]; can_write: boolean }
@@ -14,88 +15,260 @@ export type Result =
   | { id: number; sent_bytes: number }
   | { id: number; output: string; truncated: boolean; exit_code?: number };
 
-async function create(client: Connection, shells: Shells) {
-  if (shells.length >= 14)
-    throw new CliError("LIMIT", "Session already has 14 windows.");
-  const position = arrangeNewTerminal(
-    shells.map(([, size]) => ({
-      x: size.x,
-      y: size.y,
-      width: 32 + size.cols * 9,
-      height: 59 + size.rows * 19,
-    })),
-  );
-  // Create has no request ID. Match both coordinates and a previously unseen
-  // ID, even when two agents are creating the first window concurrently.
-  const x = position.x + randomInt(-15, 16);
-  const y = position.y + randomInt(-15, 16);
-  const known = new Map(shells);
-  client.send({ create: [x, y] });
-  for (;;) {
-    const { shells: updated } = await client.next();
-    const matches = updated?.filter(
-      ([id, size]) => !known.has(id) && size.x === x && size.y === y,
-    );
-    if (!matches?.length) continue;
-    if (matches.length > 1)
-      throw new CliError(
-        "AMBIGUOUS",
-        "Concurrent creates. Check ls for window IDs.",
-      );
-    const [[id, size]] = matches;
-    return { id, ...size };
-  }
-}
+type Update = { pong?: bigint; id?: number; bytes?: Buffer; gap?: boolean };
+type Listener = (update: Update, error?: unknown) => void;
 
-async function operate(
-  command: Command,
-  { client, shells, canWrite }: Awaited<ReturnType<typeof Connection.open>>,
-): Promise<Result> {
-  if (command.kind === "ls") {
+// One reader owns all WebSocket messages, even when no CLI client is waiting.
+// A command can observe updates only for the lifetime of its current connection.
+export class Session {
+  private live?: Live;
+  private streams = new Map<number, WindowStream>();
+  private listeners = new Set<Listener>();
+  private busy = new Set<string>();
+  private ping = 1n;
+  private shutdown = new AbortController();
+  private retry?: ReturnType<typeof setTimeout>;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private keys?: ReturnType<typeof credentials>;
+  constructor(private link: Link, private onEnd: () => void) {}
+
+  status() {
     return {
-      can_write: canWrite,
-      windows: shells.map(([id, size]) => ({ id, ...size })),
+      connected: !!this.live,
+      user_id: this.live?.userId ?? null,
+      subscriptions: this.streams.size,
     };
   }
-  if (command.kind !== "screen" && !canWrite) {
-    throw new CliError("READ_ONLY", "This sshx link is read-only.", 3);
-  }
-  if (command.kind === "new") return create(client, shells);
 
-  const { id } = command;
-  let size = new Map(shells).get(id);
-  if (!size) throw new CliError("NO_WINDOW", `Window ${id} does not exist.`);
-  const exec = command.kind === "exec" ? execution(command.text) : undefined;
-  const ping = BigInt(Date.now());
-  switch (command.kind) {
-    case "resize":
-      client.send({
-        move: [id, { ...size, cols: command.cols, rows: command.rows }],
-      });
-      break;
-    case "close":
-      client.send({ close: id });
-      break;
-    case "send":
-      await client.input(id, command.text);
-      // The server queues the input before answering this ping.
-      client.send({ ping });
-      break;
-    case "exec":
-    case "screen":
-      client.send({ subscribe: [id, 0] });
-      if (exec) await client.input(id, exec.input);
-      else client.send({ ping });
-      break;
+  private notify(update: Update = {}, error?: unknown) {
+    for (const listener of this.listeners) listener(update, error);
   }
 
-  let emptyAt = Infinity;
-  for (;;) {
-    const message = await client.next(emptyAt);
-    if (!message) return { id, output: "", truncated: false };
-    if (message.shells) {
-      size = new Map(message.shells).get(id);
-      if (!size) {
+  private wait<T>(
+    signal: AbortSignal,
+    check: (update: Update) => T | undefined,
+  ) {
+    signal.throwIfAborted();
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => listener({}, signal.reason);
+      const listener: Listener = (update, error) => {
+        try {
+          if (error) throw error;
+          const value = check(update);
+          if (value === undefined) return;
+          resolve(value);
+        } catch (e) {
+          reject(e);
+        }
+        signal.removeEventListener("abort", abort);
+        this.listeners.delete(listener);
+      };
+      this.listeners.add(listener);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  private reconcile(live: Live) {
+    const sizes = new Map(live.shells);
+    for (const [id, stream] of this.streams) {
+      const size = sizes.get(id);
+      if (size) stream.resize(size);
+      else {
+        this.streams.delete(id);
+        stream.dispose();
+      }
+    }
+  }
+
+  private async handle(live: Live, message: WsServer) {
+    if (message.error !== undefined) {
+      // The wire protocol does not identify the rejected request.
+      this.notify(
+        {},
+        new CliError("SERVER", "The server rejected an operation."),
+      );
+    } else if (message.shells) {
+      live.shells = message.shells;
+      this.reconcile(live);
+      this.notify();
+    } else if (message.pong !== undefined) {
+      const pong = BigInt(message.pong);
+      for (const stream of this.streams.values())
+        stream.pong(pong, () => this.notify());
+      this.notify({ pong });
+    } else if (message.chunks) {
+      const [id, seq, chunks] = message.chunks;
+      const stream = this.streams.get(id);
+      if (!stream) return;
+      const update = await stream.append(live.client, BigInt(seq), chunks);
+      this.notify({ id, ...update });
+    }
+  }
+
+  private async connect(delay = 0) {
+    try {
+      this.keys ??= credentials(this.link);
+      const live = await Connection.open(await this.keys, this.shutdown.signal);
+      if (this.shutdown.signal.aborted) {
+        live.client.dispose();
+        return;
+      }
+      this.live = live;
+      this.reconcile(live);
+      for (const stream of this.streams.values())
+        stream.subscribe(live.client, this.ping++);
+      this.notify();
+      this.heartbeat = setInterval(() => {
+        try {
+          live.client.send({ ping: this.ping++ });
+        } catch {
+          live.client.dispose();
+        }
+      }, 15000);
+      while (!this.shutdown.signal.aborted)
+        await this.handle(live, await live.client.next(45000));
+    } catch (error) {
+      clearInterval(this.heartbeat);
+      const connected = !!this.live;
+      this.live?.client.dispose();
+      this.live = undefined;
+      if (this.shutdown.signal.aborted) return;
+      // Reject in-flight operations rather than sending their input again.
+      this.notify({}, error);
+      // Don't leave a background process retrying a link that never worked.
+      if (
+        (!connected && !delay) ||
+        !(error instanceof CliError) ||
+        !["NETWORK", "SERVER"].includes(error.code)
+      ) {
+        this.onEnd();
+        return;
+      }
+      const backoff = connected ? 250 : delay;
+      this.retry = setTimeout(
+        () => void this.connect(Math.min(backoff * 2, 10000)),
+        backoff,
+      );
+    }
+  }
+
+  stop() {
+    this.shutdown.abort();
+    clearTimeout(this.retry);
+    clearInterval(this.heartbeat);
+    this.live?.client.dispose();
+    this.notify({}, new CliError("STOPPED", "The daemon stopped."));
+    for (const stream of this.streams.values()) stream.dispose();
+    this.streams.clear();
+  }
+
+  async run(command: Command, signal: AbortSignal): Promise<Result> {
+    if (this.shutdown.signal.aborted)
+      throw new CliError("STOPPED", "The daemon stopped.");
+    signal.throwIfAborted();
+    if (!this.keys) void this.connect();
+    const live = this.live ?? (await this.wait(signal, () => this.live));
+    signal.throwIfAborted();
+    if (command.kind === "ls") {
+      return {
+        can_write: live.canWrite,
+        windows: live.shells.map(([id, size]) => ({ id, ...size })),
+      };
+    }
+    if (command.kind !== "screen" && !live.canWrite)
+      throw new CliError("READ_ONLY", "This sshx link is read-only.", 3);
+
+    // Keep independent windows concurrent. Allow screen and Ctrl-C during exec.
+    const slot =
+      command.kind === "new" ? "new" : `${command.kind}:${command.id}`;
+    const exclusive = command.kind !== "screen";
+    if (exclusive && this.busy.has(slot))
+      throw new CliError(
+        "BUSY",
+        "An operation of this kind is already in progress.",
+      );
+    if (exclusive) this.busy.add(slot);
+    try {
+      if (command.kind === "new") return await this.create(live, signal);
+      return await this.operate(live, command, signal);
+    } finally {
+      this.busy.delete(slot);
+    }
+  }
+
+  private create(live: Live, signal: AbortSignal): Promise<Result> {
+    const { shells, client } = live;
+    if (shells.length >= 14)
+      throw new CliError("LIMIT", "Session already has 14 windows.");
+    const position = arrangeNewTerminal(
+      shells.map(([, size]) => ({
+        x: size.x,
+        y: size.y,
+        width: 32 + size.cols * 9,
+        height: 59 + size.rows * 19,
+      })),
+    );
+    // Create has no request ID. Match the coordinates and a previously unseen ID.
+    const x = position.x + randomInt(-15, 16);
+    const y = position.y + randomInt(-15, 16);
+    const known = new Map(shells);
+    client.send({ create: [x, y] });
+    return this.wait(signal, () => {
+      const matches = live.shells.filter(
+        ([id, size]) => !known.has(id) && size.x === x && size.y === y,
+      );
+      if (!matches.length) return;
+      if (matches.length > 1)
+        throw new CliError(
+          "AMBIGUOUS",
+          "Concurrent creates. Check ls for window IDs.",
+        );
+      const [[id, size]] = matches;
+      return { id, ...size };
+    });
+  }
+
+  private async operate(
+    live: Live,
+    command: Extract<Command, { id: number }>,
+    signal: AbortSignal,
+  ): Promise<Result> {
+    const { id } = command;
+    const { client } = live;
+    const size = new Map(live.shells).get(id);
+    if (!size) throw new CliError("NO_WINDOW", `Window ${id} does not exist.`);
+    const exec = command.kind === "exec" ? execution(command.text) : undefined;
+    let stream = this.streams.get(id);
+    if (!stream && (command.kind === "screen" || exec)) {
+      stream = new WindowStream(id, size);
+      this.streams.set(id, stream);
+      stream.subscribe(client, this.ping++);
+    }
+    const ping = this.ping++;
+    switch (command.kind) {
+      case "screen":
+        if (stream?.ready) return stream.snapshot();
+        break;
+      case "exec":
+        await client.input(id, exec!.input, signal);
+        break;
+      case "send":
+        await client.input(id, command.text, signal);
+        client.send({ ping });
+        break;
+      case "resize":
+        client.send({
+          move: [id, { ...size, cols: command.cols, rows: command.rows }],
+        });
+        break;
+      case "close":
+        client.send({ close: id });
+        break;
+    }
+
+    return this.wait<Result>(signal, (update) => {
+      const current = live.shells.find(([sid]) => sid === id)?.[1];
+      if (!current) {
         if (command.kind === "close") return { id, closed: true };
         throw new CliError(
           "CLOSED",
@@ -104,39 +277,23 @@ async function operate(
       }
       if (
         command.kind === "resize" &&
-        size.cols === command.cols &&
-        size.rows === command.rows
-      ) {
-        return { id, ...size };
-      }
-    }
-    if (message.pong !== undefined && BigInt(message.pong) === ping) {
-      if (command.kind === "send")
+        current.cols === command.cols &&
+        current.rows === command.rows
+      )
+        return { id, ...current };
+      if (command.kind === "send" && update.pong === ping)
         return { id, sent_bytes: Buffer.byteLength(command.text) };
-      // subscribe_chunks sends the retained history in one batch, and sends
-      // nothing for an empty PTY. Allow the subscription task to run after pong.
-      if (command.kind === "screen") emptyAt = performance.now() + 350;
-    }
-    if (message.chunks?.[0] === id) {
-      const data = await client.output(message.chunks);
-      if (command.kind === "screen") {
-        return {
-          id,
-          output: await render(size, data),
-          truncated: BigInt(message.chunks[1]) > 0n,
-        };
+      if (command.kind === "screen" && stream?.ready) return stream.snapshot();
+      if (exec && update.id === id) {
+        if (update.gap)
+          throw new CliError(
+            "GAP",
+            "The server dropped part of the terminal output.",
+          );
+        if (!update.bytes) return;
+        const result = exec.capture.push(update.bytes);
+        if (result) return { id, ...result };
       }
-      const result = exec?.capture.push(data);
-      if (result) return { id, ...result };
-    }
-  }
-}
-
-export async function run(command: Command, timeout: number) {
-  const session = await Connection.open(loadLink(), timeout);
-  try {
-    return await operate(command, session);
-  } finally {
-    session.client.dispose();
+    });
   }
 }

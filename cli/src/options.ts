@@ -19,6 +19,11 @@ export const help = `sshxctl <command> [--json | --text] [--timeout 30s]
   send ID --key ctrl-c                   Send a key (ctrl-a..z, enter, tab,
                                          escape, backspace, up/down/left/right)
   close ID                               Close a window
+  daemon status                          Inspect this link's local daemon
+  daemon stop                            Disconnect it without closing windows
+  -V, -v, --version                      Show the local CLI version without connecting
+
+Connections are reused automatically and expire after 10 idle minutes.
 
 Use --stdin in place of text or command. Pass -- before a leading dash.
 SSHX_URL comes from the environment or .env. JSON is the default when piped.
@@ -94,6 +99,8 @@ export type Command =
   | { kind: "resize"; id: number; cols: number; rows: number }
   | { kind: "send" | "exec"; id: number; text: string };
 
+export type Control = { kind: "daemon"; action: "status" | "stop" };
+
 function usage(message: string): never {
   throw new CliError("USAGE", message + " See sshxctl --help.", 2);
 }
@@ -155,27 +162,37 @@ export async function options(args: string[]) {
     values,
     positionals: [kind, ...params],
   } = parse();
-  const duration = /^(\d+)(ms|s|m)?$/.exec(values.timeout ?? "30s");
-  if (!duration) usage("Invalid timeout. Use 500ms, 30s or 1m.");
-  const timeout =
-    Number(duration[1]) *
-    (duration[2] === "ms" ? 1 : duration[2] === "m" ? 60000 : 1000);
-  if (timeout < 1 || timeout > 86400000) usage("Timeout must be 1ms to 24h.");
+  const timeout = parseDuration(values.timeout ?? "30s");
   if (values.text && values.json) usage("Choose --text or --json.");
   if (kind !== "send" && (values.key !== undefined || values.enter))
     usage("--key and --enter require send.");
   if (kind !== "send" && kind !== "exec" && values.stdin)
     usage("--stdin requires exec or send.");
   if (
-    !["ls", "screen", "new", "close", "resize", "exec", "send"].includes(kind)
+    ![
+      "ls",
+      "screen",
+      "new",
+      "close",
+      "resize",
+      "exec",
+      "send",
+      "daemon",
+    ].includes(kind)
   )
     usage("Unknown command.");
 
   function count(n: number) {
     if (params.length !== n) usage("Wrong number of arguments.");
   }
-  let command: Command;
-  if (kind === "ls" || kind === "new") {
+  let command: Command | Control;
+  if (kind === "daemon") {
+    count(1);
+    const action = params[0];
+    if (action !== "status" && action !== "stop")
+      usage("Expected daemon status or daemon stop.");
+    command = { kind, action };
+  } else if (kind === "ls" || kind === "new") {
     count(0);
     command = { kind };
   } else {
@@ -210,4 +227,14 @@ export async function options(args: string[]) {
     timeout,
     json: values.json || (!values.text && !process.stdout.isTTY),
   };
+}
+
+export function parseDuration(value: string) {
+  const duration = /^(\d+)(ms|s|m)?$/.exec(value);
+  if (!duration) usage("Invalid timeout. Use 500ms, 30s or 1m.");
+  const timeout =
+    Number(duration[1]) *
+    (duration[2] === "ms" ? 1 : duration[2] === "m" ? 60000 : 1000);
+  if (timeout < 1 || timeout > 86400000) usage("Timeout must be 1ms to 24h.");
+  return timeout;
 }

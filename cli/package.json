@@ -1,12 +1,15 @@
 {
   "name": "sshxctl",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build src/main.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile dist/sshxctl",
+    "compile": "bun build src/main.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig",
+    "build": "bun run compile --outfile dist/sshxctl",
+    "build:preview": "bun run compile --outfile dist/preview/sshxctl",
     "check": "tsc --noEmit",
     "test": "bun test ./test/",
-    "test:local": "bun run build && bun test integration/local.test.ts"
+    "test:local": "bun run build:preview && bun test ./integration/"
   },
   "dependencies": {
     "@xterm/headless": "^6.0.0",

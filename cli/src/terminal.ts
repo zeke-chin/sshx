@@ -4,27 +4,46 @@ import { Terminal } from "@xterm/headless";
 import type { WsWinsize } from "../../src/lib/protocol";
 import { CliError } from "./options";
 
-export async function render({ cols, rows }: WsWinsize, data: Uint8Array) {
-  if (rows < 1 || rows > 500 || cols < 2 || cols > 1000) {
-    throw new CliError("SIZE", "Unsupported window dimensions.");
+export class Screen {
+  private term: Terminal;
+  constructor({ cols, rows }: WsWinsize) {
+    checkSize(cols, rows);
+    this.term = new Terminal({
+      cols,
+      rows,
+      allowProposedApi: true,
+      scrollback: 0,
+    });
   }
-  const term = new Terminal({
-    cols,
-    rows,
-    allowProposedApi: true,
-    scrollback: 0,
-  });
-  try {
-    await new Promise<void>((done) => term.write(data, done));
-    const buffer = term.buffer.active;
+
+  resize({ cols, rows }: WsWinsize) {
+    checkSize(cols, rows);
+    if (this.term.cols !== cols || this.term.rows !== rows)
+      this.term.resize(cols, rows);
+  }
+
+  write(data: Uint8Array) {
+    return new Promise<void>((done) => this.term.write(data, done));
+  }
+
+  text() {
+    const buffer = this.term.buffer.active;
     const lines = Array.from(
-      { length: rows },
+      { length: this.term.rows },
       (_, i) =>
         buffer.getLine(buffer.viewportY + i)?.translateToString(true) ?? "",
     );
     return lines.join("\n").replace(/\n+$/, "");
-  } finally {
-    term.dispose();
+  }
+
+  dispose() {
+    this.term.dispose();
+  }
+}
+
+function checkSize(cols: number, rows: number) {
+  if (rows < 1 || rows > 500 || cols < 2 || cols > 1000) {
+    throw new CliError("SIZE", "Unsupported window dimensions.");
   }
 }
 

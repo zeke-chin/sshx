@@ -1,7 +1,15 @@
-import { run, type Result } from "./commands";
+import { name, version } from "../package.json";
+import { run, serve } from "./daemon";
 import { CliError, help, options } from "./options";
 
-function text(result: Result) {
+function text(result: Awaited<ReturnType<typeof run>>) {
+  if ("running" in result) {
+    if (!result.running) return "Stopped\n";
+    const state = result.connected ? "connected" : "connecting";
+    return `Daemon ${result.pid} (${
+      result.version ?? "unversioned"
+    }) ${state}, ${result.subscriptions} subscribed windows\n`;
+  }
   if ("windows" in result) {
     if (!result.can_write) console.error("Read-only link");
     const rows = result.windows.map((w) =>
@@ -26,8 +34,21 @@ const flags = args.slice(
   0,
   args.includes("--") ? args.indexOf("--") : args.length,
 );
-if (!args.length || flags.includes("--help") || flags.includes("-h")) {
+if (args.length === 1 && args[0] === "--daemon-child") {
+  try {
+    await serve();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE")
+      process.exitCode = 1;
+  }
+} else if (!args.length || flags.includes("--help") || flags.includes("-h")) {
   console.log(help);
+} else if (flags.some((arg) => ["--version", "-V", "-v"].includes(arg))) {
+  console.log(
+    flags.includes("--json")
+      ? JSON.stringify({ name, version })
+      : `${name} ${version}`,
+  );
 } else {
   try {
     const { command, timeout, json } = await options(args);

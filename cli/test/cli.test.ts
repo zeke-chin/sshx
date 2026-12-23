@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { cipher } from "../src/connection";
 import { envURL, options, parseLink } from "../src/options";
-import { Capture, execution, render } from "../src/terminal";
+import { Capture, execution, Screen } from "../src/terminal";
 
 test("keep both secrets in the fragment, out of the WebSocket URL", () => {
   const link = "https://example.test:8051/s/room#key,pass";
@@ -98,5 +98,8 @@ test("screen resolves cursor motion, colors and the alternate buffer", async () 
   const data = Buffer.from(
     "old text\x1b[?1049h\x1b[Hfirst\r\x1b[2K\x1b[31mfinal\x1b[0m\r\n你好",
   );
-  expect(await render(size, data)).toBe("final\n你好");
+  const screen = new Screen(size);
+  await screen.write(data);
+  expect(screen.text()).toBe("final\n你好");
+  screen.dispose();
 });

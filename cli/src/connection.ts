@@ -18,21 +18,24 @@ export function cipher(key: string) {
   return Encrypt.new(key, argon2id);
 }
 
-type Link = ReturnType<typeof parseLink>;
+export type Link = ReturnType<typeof parseLink>;
 
-// One connection per invocation. Never retry a write after losing its reply.
+// Derive once per daemon, including across transport reconnects.
+export async function credentials(link: Link) {
+  const encryption = await cipher(link.key);
+  const auth = await encryption.zeros();
+  const write = link.writeKey
+    ? await (await cipher(link.writeKey)).zeros()
+    : null;
+  return { endpoint: link.endpoint, encryption, auth, write };
+}
+
 export class Connection {
   private socket: WebSocket;
   private reader: ReadableStreamDefaultReader<ArrayBuffer>;
-  private deadline: number;
-  private expectedOffset?: bigint;
+  private inputOffset = randomBytes(8).readBigUInt64BE();
 
-  private constructor(
-    endpoint: string,
-    private encryption: Encrypt,
-    timeout: number,
-  ) {
-    this.deadline = performance.now() + timeout;
+  private constructor(endpoint: string, private encryption: Encrypt) {
     const socket = (this.socket = new WebSocket(endpoint));
     socket.binaryType = "arraybuffer";
     this.reader = new ReadableStream<ArrayBuffer>(
@@ -81,13 +84,19 @@ export class Connection {
     ).getReader();
   }
 
-  static async open(link: Link, timeout: number) {
-    const encryption = await cipher(link.key);
-    const auth = await encryption.zeros();
-    const write = link.writeKey
-      ? await (await cipher(link.writeKey)).zeros()
-      : null;
-    const client = new Connection(link.endpoint, encryption, timeout);
+  static async open(
+    {
+      endpoint,
+      encryption,
+      auth,
+      write,
+    }: Awaited<ReturnType<typeof credentials>>,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const client = new Connection(endpoint, encryption);
+    const abort = () => client.dispose();
+    signal.addEventListener("abort", abort, { once: true });
     try {
       const { hello } = await client.next();
       if (!hello) throw new CliError("PROTOCOL", "Expected the sshx greeting.");
@@ -95,14 +104,22 @@ export class Connection {
       const { users } = await client.next();
       const me = users?.find(([id]) => id === hello[0]);
       if (!me) throw new CliError("PROTOCOL", "Missing session permissions.");
+      client.send({ setName: "Agent" });
       for (;;) {
         const { shells } = await client.next();
         if (shells)
-          return { client, shells, canWrite: me[1].canWrite === true };
+          return {
+            client,
+            shells,
+            canWrite: me[1].canWrite === true,
+            userId: hello[0],
+          };
       }
     } catch (error) {
       client.dispose();
       throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
     }
   }
 
@@ -118,58 +135,37 @@ export class Connection {
     this.socket.send(encode(message));
   }
 
-  // Every invocation sends at most one encrypted input frame.
-  async input(id: number, text: string) {
-    const offset = randomBytes(8).readBigUInt64BE();
-    const data = await this.encryption.segment(
-      0x200000000n,
-      offset,
-      Buffer.from(text),
-    );
+  async input(id: number, text: string, signal: AbortSignal) {
+    const bytes = Buffer.from(text);
+    // Reserve a distinct byte range before yielding to concurrent callers.
+    const offset = this.inputOffset;
+    this.inputOffset += BigInt(bytes.length);
+    const data = await this.encryption.segment(0x200000000n, offset, bytes);
+    signal.throwIfAborted();
     this.send({ data: [id, data, offset] });
   }
 
-  async output([id, seq, chunks]: NonNullable<WsServer["chunks"]>) {
-    const offset = BigInt(seq);
-    if (this.expectedOffset !== undefined && offset !== this.expectedOffset) {
-      throw new CliError(
-        "GAP",
-        "The server dropped part of the terminal output.",
-      );
-    }
-    const data = Buffer.concat(chunks);
-    this.expectedOffset = offset + BigInt(data.length);
-    const bytes = await this.encryption.segment(
-      0x100000000n | BigInt(id),
-      offset,
-      data,
+  async output(id: number, seq: bigint, data: Buffer) {
+    return Buffer.from(
+      await this.encryption.segment(0x100000000n | BigInt(id), seq, data),
     );
-    return Buffer.from(bytes);
   }
 
-  async next(): Promise<WsServer>;
-  async next(until: number): Promise<WsServer | null>;
-  async next(until = Infinity): Promise<WsServer | null> {
-    const now = performance.now();
-    const timeout = new CliError(
-      "TIMEOUT",
-      "Timed out. Any submitted command may still be running.",
-      124,
-    );
-    if (now >= this.deadline) throw timeout;
-    if (now >= until) return null;
+  async next(timeout = 30000): Promise<WsServer> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
         this.reader.read(),
-        new Promise<null>((resolve, reject) => {
+        new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => (until < this.deadline ? resolve(null) : reject(timeout)),
-            Math.min(until, this.deadline) - now,
+            () =>
+              reject(
+                new CliError("NETWORK", "No response from the sshx server."),
+              ),
+            timeout,
           );
         }),
       ]);
-      if (!result) return null;
       if (result.done)
         throw new CliError("NETWORK", "Connection closed before confirmation.");
       let message: WsServer;
@@ -180,8 +176,6 @@ export class Connection {
       }
       if (message.invalidAuth !== undefined)
         throw new CliError("AUTH", "Invalid sshx key or write password.", 3);
-      if (message.error !== undefined)
-        throw new CliError("SERVER", "The server rejected the operation.");
       return message;
     } finally {
       clearTimeout(timer);
